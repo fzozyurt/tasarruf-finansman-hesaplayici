@@ -15,8 +15,7 @@ import {
   TableRow,
   InputAdornment,
   FormControlLabel,
-  Switch,
-  Checkbox
+  Switch
 } from '@mui/material';
 
 const theme = createTheme({
@@ -43,6 +42,7 @@ function App() {
     commissionInstallments: '',
     salary: '',
     totalMonthlyPayment: '', // Toplam aylık ödeme tutarı
+    targetDeliveryMonth: '', // Belirli bir ayda finansman almak için
     optimizePayments: true, // En erken teslim için optimize et
     excludeCommissionFromSalary: false // Komisyonu maaştan çıkarma
   });
@@ -68,6 +68,7 @@ function App() {
       commissionInstallments,
       salary,
       totalMonthlyPayment,
+      targetDeliveryMonth,
       optimizePayments,
       excludeCommissionFromSalary
     } = inputs;
@@ -93,9 +94,6 @@ function App() {
     const targetSavings = total * ratio; // Hedef tasarruf tutarı
     const commission = total * commRate; // Toplam komisyon
     const monthlyCommission = commission / commInst; // Aylık komisyon taksiti
-    
-    // Minimum komisyon kontrolü: -10K'ya kadar düşürülebilir
-    const minCommission = Math.max(monthlyCommission - 10000, 0);
     
     // Aylık taksit hesaplama
     let monthlyInstallment;
@@ -213,8 +211,44 @@ function App() {
     
     let finalPlan = [...paymentPlan];
     
-    // En erken teslim için optimize et
-    if (optimizePayments) {
+    // Hedef teslim ayı belirtilmişse ona göre hesapla
+    if (targetDeliveryMonth && parseInt(targetDeliveryMonth) >= 5) {
+      const targetMonth = parseInt(targetDeliveryMonth);
+      finalPlan = calculateForTargetMonth(targetMonth, {
+        total,
+        targetSavings,
+        monthlyCommission,
+        commInst,
+        excludeCommissionFromSalary,
+        sal,
+        userTotalPayment
+      });
+      
+      if (finalPlan) {
+        // Hedef ay planı ile sonuçları güncelle
+        const targetFinanceMonth = finalPlan.findIndex(p => p.status === "🎉 Finansman alınır!") + 1;
+        
+        // İlk ayın ödeme bilgilerini güncelle
+        const firstMonthInstallment = finalPlan[0]?.savingsInstallmentRaw || 0;
+        const firstMonthCommission = excludeCommissionFromSalary ? 0 : monthlyCommission;
+        const firstMonthTotal = firstMonthInstallment + firstMonthCommission;
+        const newSalaryRatio = sal > 0 ? (firstMonthTotal / sal * 100).toFixed(2) : '0';
+        
+        setResults(prev => ({
+          ...prev,
+          financeReceivedMonth: targetFinanceMonth,
+          totalMonths: finalPlan.length,
+          monthlyInstallment: formatCurrency(firstMonthInstallment),
+          firstMonthPayment: formatCurrency(firstMonthTotal),
+          salaryRatio: newSalaryRatio + '%'
+        }));
+      } else {
+        // Hata durumunda mevcut planı kullan
+        finalPlan = paymentPlan;
+      }
+    }
+    // En erken teslim için optimize et (sadece hedef ay belirtilmemişse)
+    else if (optimizePayments && !targetDeliveryMonth) {
       finalPlan = optimizeForEarliestDelivery(paymentPlan, {
         total,
         targetSavings,
@@ -237,6 +271,164 @@ function App() {
     }
     
     setEditablePaymentPlan(finalPlan); // Düzenlenebilir kopya
+  };
+
+  // Belirli bir ayda teslim için hesaplama fonksiyonu
+  const calculateForTargetMonth = (targetMonth, params) => {
+    const { total, targetSavings, monthlyCommission, commInst, excludeCommissionFromSalary, sal, userTotalPayment } = params;
+    
+    if (targetMonth < 5) {
+      alert('Finansman en erken 5. ayda alınabilir.');
+      return null;
+    }
+    
+    // Peşinat
+    const downPaymentAmount = inputs.downPayment * 1000000;
+    
+    // Hedef aya kadar ödenmesi gereken tutar (hedef tasarruf - peşinat)
+    const remainingForTarget = targetSavings - downPaymentAmount;
+    
+    if (remainingForTarget <= 0) {
+      // Peşinat zaten hedefe ulaştırıyor
+      return calculateNormalPlan(params, targetMonth);
+    }
+    
+    // Hedef aya kadar gereken aylık taksit
+    const requiredMonthlyInstallment = Math.ceil(remainingForTarget / targetMonth);
+    
+    // Maksimum ödeme kapasitesi kontrolü
+    let maxMonthlyCapacity;
+    if (userTotalPayment) {
+      maxMonthlyCapacity = userTotalPayment;
+    } else {
+      maxMonthlyCapacity = sal;
+    }
+    
+    if (!excludeCommissionFromSalary) {
+      maxMonthlyCapacity -= monthlyCommission;
+    }
+    
+    if (requiredMonthlyInstallment > maxMonthlyCapacity) {
+      alert(`${targetMonth}. ayda finansman alabilmek için aylık ${formatCurrency(requiredMonthlyInstallment)} ödeme gerekiyor, ancak maksimum kapasiteniz ${formatCurrency(maxMonthlyCapacity)}. Daha uzun bir süre seçin veya ödeme kapasitesini artırın.`);
+      return null;
+    }
+    
+    // Plan oluştur
+    const plan = [];
+    let cumulativePaid = downPaymentAmount;
+    
+    for (let i = 1; i <= targetMonth; i++) {
+      const remainingDebt = total - cumulativePaid;
+      const monthlyPayment = Math.min(requiredMonthlyInstallment, remainingDebt);
+      const komisyonAy = i <= commInst ? monthlyCommission : 0;
+      
+      cumulativePaid += monthlyPayment;
+      
+      let status = "Tasarruf dönemi";
+      if (i === targetMonth) {
+        status = "🎉 Finansman alınır!";
+      }
+      
+      plan.push({
+        month: i,
+        savingsInstallment: formatCurrency(monthlyPayment),
+        savingsInstallmentRaw: monthlyPayment,
+        commissionInstallment: formatCurrency(komisyonAy),
+        totalPayment: formatCurrency(monthlyPayment + komisyonAy),
+        accumulatedSavings: formatCurrency(cumulativePaid - downPaymentAmount),
+        paidTotal: formatCurrency(cumulativePaid),
+        remainingDebt: formatCurrency(Math.max(0, total - cumulativePaid)),
+        status: status
+      });
+    }
+    
+    // Finansman aldıktan sonraki aylar (eğer borç kaldıysa)
+    let monthCounter = targetMonth + 1;
+    while (cumulativePaid < total && monthCounter <= 200) {
+      const remainingDebt = total - cumulativePaid;
+      const monthlyPayment = Math.min(maxMonthlyCapacity, remainingDebt);
+      const komisyonAy = monthCounter <= commInst ? monthlyCommission : 0;
+      
+      cumulativePaid += monthlyPayment;
+      
+      plan.push({
+        month: monthCounter,
+        savingsInstallment: formatCurrency(monthlyPayment),
+        savingsInstallmentRaw: monthlyPayment,
+        commissionInstallment: formatCurrency(komisyonAy),
+        totalPayment: formatCurrency(monthlyPayment + komisyonAy),
+        accumulatedSavings: formatCurrency(cumulativePaid - downPaymentAmount),
+        paidTotal: formatCurrency(cumulativePaid),
+        remainingDebt: formatCurrency(Math.max(0, total - cumulativePaid)),
+        status: "Ödeme dönemi"
+      });
+      
+      monthCounter++;
+    }
+    
+    return plan;
+  };
+
+  // Normal plan hesaplama fonksiyonu (optimize olmayan)
+  const calculateNormalPlan = (params, financeMonth = null) => {
+    const { total, targetSavings, monthlyCommission, commInst, excludeCommissionFromSalary, sal, userTotalPayment } = params;
+    
+    // Maksimum aylık ödeme kapasitesini hesapla
+    let maxMonthlyCapacity;
+    if (userTotalPayment) {
+      maxMonthlyCapacity = userTotalPayment;
+    } else {
+      maxMonthlyCapacity = sal;
+    }
+    
+    if (!excludeCommissionFromSalary) {
+      maxMonthlyCapacity -= monthlyCommission;
+    }
+    
+    const plan = [];
+    let cumulativePaid = inputs.downPayment * 1000000;
+    let financeReceivedMonth = financeMonth;
+    let monthCounter = 1;
+    
+    while (cumulativePaid < total && monthCounter <= 200) {
+      const remainingDebt = total - cumulativePaid;
+      const monthlyPayment = Math.min(maxMonthlyCapacity, remainingDebt);
+      const komisyonAy = monthCounter <= commInst ? monthlyCommission : 0;
+      const previousCumulative = cumulativePaid;
+      
+      cumulativePaid += monthlyPayment;
+      
+      // Finansman alınacak ayı belirle (sadece financeMonth verilmemişse)
+      if (financeReceivedMonth === null && previousCumulative < targetSavings && cumulativePaid >= targetSavings && monthCounter >= 5) {
+        financeReceivedMonth = monthCounter;
+      }
+      
+      // Durum belirleme
+      let status = "Tasarruf dönemi";
+      if (financeReceivedMonth !== null) {
+        if (monthCounter === financeReceivedMonth) {
+          status = "🎉 Finansman alınır!";
+        } else if (monthCounter > financeReceivedMonth) {
+          status = "Ödeme dönemi";
+        }
+      }
+      
+      plan.push({
+        month: monthCounter,
+        savingsInstallment: formatCurrency(monthlyPayment),
+        savingsInstallmentRaw: monthlyPayment,
+        commissionInstallment: formatCurrency(komisyonAy),
+        totalPayment: formatCurrency(monthlyPayment + komisyonAy),
+        accumulatedSavings: formatCurrency(cumulativePaid - inputs.downPayment * 1000000),
+        paidTotal: formatCurrency(cumulativePaid),
+        remainingDebt: formatCurrency(Math.max(0, total - cumulativePaid)),
+        status: status
+      });
+      
+      monthCounter++;
+    }
+    
+    return plan;
   };
 
   // En erken teslim için optimize etme fonksiyonu
@@ -431,9 +623,6 @@ function App() {
     // Üst kısımdaki sonuçları da güncelle
     const newFinanceReceivedMonth = financeReceivedMonth || 0;
     const newTotalMonths = newPlan.length;
-    const lastPlan = newPlan[newPlan.length - 1];
-    const totalPaid = parseFloat(lastPlan?.paidTotal?.toString().replace(/[.,]/g, '')) || 0;
-    const receivedAmount = totalAmount - targetAmount;
     
     // İlk ayın toplam ödemesi (taksit + komisyon)
     const firstMonthTaksit = newPlan[0]?.savingsInstallmentRaw || 0;
@@ -489,7 +678,8 @@ function App() {
         <Paper elevation={3} sx={{ p: 3, mb: 3 }}>
           <Typography variant="body2" color="text.secondary" gutterBottom>
             📝 <strong>Kullanım:</strong> Tutarları milyon cinsinden (örn: 5 = 5M TL), maaş/ödemeyi bin cinsinden (örn: 90 = 90K TL) girin.<br/>
-            💡 <strong>İpucu:</strong> "Toplam Aylık Ödeme" doldurursanız maaş yerine kullanılır. Taksitler minimum (komisyon - 10K) seviyesine düşürülebilir.
+            💡 <strong>İpucu:</strong> "Toplam Aylık Ödeme" doldurursanız maaş yerine kullanılır. Taksitler minimum (komisyon - 10K) seviyesine düşürülebilir.<br/>
+            🎯 <strong>Yeni:</strong> "Hedef Teslim Ayı" belirtirseniz o aya özel hesaplama yapılır ve otomatik taksit tutarı belirlenir.
           </Typography>
           <Grid container spacing={2}>
             <Grid item xs={12} sm={6}>
@@ -590,6 +780,21 @@ function App() {
                 helperText="Bin cinsinden - Bu doluysa maaş yerine kullanılır"
               />
             </Grid>
+            <Grid item xs={12} sm={6}>
+              <TextField
+                fullWidth
+                label="Hedef Teslim Ayı (Opsiyonel)"
+                name="targetDeliveryMonth"
+                type="number"
+                value={inputs.targetDeliveryMonth}
+                onChange={handleInputChange}
+                placeholder="10"
+                helperText="Belirli bir ayda finansman almak istiyorsanız (min 5. ay)"
+                InputProps={{
+                  inputProps: { min: 5, max: 120 }
+                }}
+              />
+            </Grid>
             
             {/* Hesaplama Seçenekleri */}
             <Grid item xs={12}>
@@ -604,12 +809,16 @@ function App() {
                     checked={inputs.optimizePayments}
                     onChange={handleInputChange}
                     name="optimizePayments"
+                    disabled={!!inputs.targetDeliveryMonth}
                   />
                 }
                 label="En Erken Teslim İçin Optimize Et"
               />
               <Typography variant="body2" color="text.secondary">
-                Maksimum taksitlerle en hızlı ödeme planı oluşturur
+                {inputs.targetDeliveryMonth ? 
+                  "Hedef ay belirtildiğinde otomatik hesaplanır" :
+                  "Maksimum taksitlerle en hızlı ödeme planı oluşturur"
+                }
               </Typography>
             </Grid>
             <Grid item xs={12} sm={6}>
